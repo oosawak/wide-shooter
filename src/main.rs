@@ -616,7 +616,7 @@ mod sound {
                 Sfx::Hit => noise() * 0.16 * (1.0 - k) * (1.0 - k),
                 Sfx::Explosion | Sfx::BossExplosion => {
                     let big = self.kind == Sfx::BossExplosion;
-                    let gain = if big { 0.75 } else { 0.5 };
+                    let gain = if big { 0.6 } else { 0.5 };
                     let n = noise();
                     let f = 160.0 - 110.0 * k;
                     let boom = (2.0 * std::f32::consts::PI * f * t).sin() * 0.6;
@@ -628,16 +628,79 @@ mod sound {
         }
     }
 
+    // ------------------------------------------------------------ BGM
+
+    /// Step-sequenced BGM: Am - F - C - G, one bar each, 96 BPM,
+    /// 16th-note steps (7500 samples). Bass on the beat structure,
+    /// a quiet arpeggio on 8ths, and a soft pad per bar. Kept well
+    /// under the effects in level.
+    const STEP_SAMPLES: u64 = 7_500;
+    const CHORD_ROOT: [f32; 4] = [55.00, 43.65, 65.41, 49.00]; // A1 F1 C2 G1
+    const CHORD_TONES: [[f32; 3]; 4] = [
+        [220.00, 261.63, 329.63], // Am
+        [174.61, 220.00, 261.63], // F
+        [130.81, 164.81, 196.00], // C
+        [146.83, 196.00, 246.94], // G
+    ];
+    const ARP_PATTERN: [usize; 6] = [0, 1, 2, 1, 2, 0];
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum MusicKind {
+        Bass,
+        Arp,
+        Pad,
+    }
+
+    #[derive(Clone, Copy)]
+    struct MusicVoice {
+        kind: MusicKind,
+        freq: f32,
+        pos: u32,
+        dur: u32,
+        gain: f32,
+    }
+
+    impl MusicVoice {
+        fn sample(&mut self) -> f32 {
+            let t = self.pos as f32 / RATE as f32;
+            let dur_s = self.dur as f32 / RATE as f32;
+            let k = (t / dur_s).min(1.0);
+            let ph = 2.0 * std::f32::consts::PI * self.freq * t;
+            let v = match self.kind {
+                MusicKind::Bass => {
+                    let env = (k * 12.0).min(1.0) * (1.0 - 0.35 * k);
+                    (ph.sin() + 0.3 * (2.0 * ph).sin()) * env
+                }
+                MusicKind::Arp => {
+                    let env = (-4.5 * k).exp();
+                    ph.sin() * env
+                }
+                MusicKind::Pad => {
+                    let env = (k * 5.0).min(1.0) * (1.0 - (k - 0.75).max(0.0) * 4.0).max(0.0);
+                    (ph.sin() + 0.2 * (3.0 * ph).sin()) * env
+                }
+            };
+            self.pos += 1;
+            v * self.gain
+        }
+    }
+
     #[derive(Default)]
     pub struct Mixer {
         voices: Vec<Voice>,
         seed: u32,
         lp: f32,
+        music_on: bool,
+        music_time: u64,
+        music_step: u64,
+        music_voices: Vec<MusicVoice>,
+        arp_idx: usize,
     }
 
     impl Mixer {
         pub fn new() -> Mixer {
-            Mixer { voices: Vec::new(), seed: 0x9e3779b9, lp: 0.0 }
+            // music_step starts out of range so step 0 fires immediately.
+            Mixer { music_on: true, music_step: u64::MAX, ..Mixer::default() }
         }
         pub fn trigger(&mut self, sfx: Sfx) {
             self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -645,12 +708,70 @@ mod sound {
                 self.voices.push(Voice { kind: sfx, pos: 0, seed: self.seed });
             }
         }
-        /// Render interleaved stereo i16 samples (mono effects, both ears).
+
+        fn on_music_step(&mut self, step: u64) {
+            let s16 = (step % 16) as usize;
+            let bar = ((step / 16) % 4) as usize;
+            let root = CHORD_ROOT[bar];
+            if s16 == 0 {
+                // Pad: the whole triad for the bar.
+                for f in CHORD_TONES[bar] {
+                    self.music_voices.push(MusicVoice {
+                        kind: MusicKind::Pad,
+                        freq: f,
+                        pos: 0,
+                        dur: (STEP_SAMPLES * 16) as u32,
+                        gain: 0.045,
+                    });
+                }
+            }
+            // Bass: root on 0 and 8, fifth on 10, octave on 14.
+            let bass_note = match s16 {
+                0 | 8 => Some(root),
+                10 => Some(root * 1.5),
+                14 => Some(root * 2.0),
+                _ => None,
+            };
+            if let Some(f) = bass_note {
+                self.music_voices.push(MusicVoice {
+                    kind: MusicKind::Bass,
+                    freq: f,
+                    pos: 0,
+                    dur: (STEP_SAMPLES * 3) as u32,
+                    gain: 0.20,
+                });
+            }
+            // Arpeggio on 8th notes, cycling the chord tones an octave up.
+            if s16 % 2 == 0 {
+                let tone = CHORD_TONES[bar][ARP_PATTERN[self.arp_idx % ARP_PATTERN.len()]];
+                self.arp_idx += 1;
+                self.music_voices.push(MusicVoice {
+                    kind: MusicKind::Arp,
+                    freq: tone * 2.0,
+                    pos: 0,
+                    dur: (STEP_SAMPLES * 2) as u32,
+                    gain: 0.06,
+                });
+            }
+        }
+
+        /// Render interleaved stereo i16 samples (mono mix, both ears).
         pub fn render(&mut self, out: &mut [i16]) {
             let frames = out.len() / 2;
             for i in 0..frames {
+                if self.music_on {
+                    let step = self.music_time / STEP_SAMPLES;
+                    if step != self.music_step {
+                        self.music_step = step;
+                        self.on_music_step(step);
+                    }
+                    self.music_time += 1;
+                }
                 let mut acc = 0.0f32;
                 for v in &mut self.voices {
+                    acc += v.sample();
+                }
+                for v in &mut self.music_voices {
                     acc += v.sample();
                 }
                 // Gentle smoothing to take the edge off the noise bursts.
@@ -661,6 +782,7 @@ mod sound {
                 out[i * 2 + 1] = s;
             }
             self.voices.retain(|v| v.pos < v.duration());
+            self.music_voices.retain(|v| v.pos < v.dur);
         }
     }
 
@@ -881,19 +1003,19 @@ mod sound {
     /// Offline render for `--wav`: a short scripted sequence so the
     /// effects can be auditioned on a PC.
     pub fn render_demo_wav(path: &str) -> std::io::Result<()> {
-        let seconds = 3.0f32;
+        // 12 s: the BGM loops throughout (Am F C G, ~10 s per cycle),
+        // with a few effects on top so both layers can be auditioned.
+        let seconds = 12.0f32;
         let total = (RATE as f32 * seconds) as usize;
         let mut mixer = Mixer::new();
         let mut pcm = vec![0i16; total * 2];
-        let script: [(f32, Sfx); 8] = [
-            (0.05, Sfx::Shot),
-            (0.20, Sfx::Shot),
-            (0.35, Sfx::Shot),
-            (0.55, Sfx::Hit),
-            (0.65, Sfx::Hit),
-            (0.90, Sfx::Explosion),
-            (1.50, Sfx::Shot),
-            (1.90, Sfx::BossExplosion),
+        let script: [(f32, Sfx); 6] = [
+            (1.05, Sfx::Shot),
+            (1.20, Sfx::Shot),
+            (1.35, Sfx::Shot),
+            (2.55, Sfx::Hit),
+            (3.90, Sfx::Explosion),
+            (8.90, Sfx::BossExplosion),
         ];
         let chunk = 1024;
         let mut done = 0;
