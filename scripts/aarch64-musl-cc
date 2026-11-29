@@ -1,0 +1,3 @@
+#!/bin/sh
+# Linker driver for aarch64 musl cross builds: clang + lld from the tools dir.
+exec /home/hatch/workspace/tools/llvm-23.1.5/bin/clang --target=aarch64-linux-musl -fuse-ld=lld "$@"

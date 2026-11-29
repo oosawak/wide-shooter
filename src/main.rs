@@ -1,0 +1,1083 @@
+//! FJ1 wide shooter - scaffold.
+//!
+//! A Darius-like side-scrolling shooter sized for the FJ1's 1920x480
+//! framebuffer. No LVGL: draws straight into /dev/fb0 with an mmap'ed
+//! back buffer, reads touch from evdev, and runs a fixed game loop.
+//!
+//! Controls (decided 2026-11-29): touch drag steers the ship, and the
+//! FJ1's own faders steer it too - crossfader for left/right, channel
+//! fader for up/down - via fj1controld CONTROL_VALUE events. Touch
+//! wins while a finger is down; faders take over once they have
+//! actually been moved. Sound is still a stub for the next step.
+//!
+//! Run modes:
+//!   (no args)      normal: open /dev/fb0 and /dev/input/event2
+//!   --headless N   run the game logic for N frames without a display
+//!                  (build/smoke tests on a PC)
+//!   --selftest     check the fj1controld codec and client against a
+//!                  mock server on 127.0.0.1:4771, then exit
+
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::unix::io::AsRawFd;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------- fbdev
+
+// ioctl request numbers; the parameter type differs between glibc
+// (c_ulong) and musl (c_int), so keep them untyped and cast at the call.
+const FBIOGET_VSCREENINFO: u64 = 0x4600;
+const FBIOGET_FSCREENINFO: u64 = 0x4602;
+
+struct Fb {
+    ptr: *mut u8,
+    len: usize,
+    xres: usize,
+    yres: usize,
+    bpp: usize,
+    line_length: usize,
+    rotated: bool, // physical panel is 480x1920, logical view is 1920x480
+}
+
+impl Fb {
+    fn open(path: &str) -> std::io::Result<Fb> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let fd = file.as_raw_fd();
+        let mut vinfo = [0u32; 40];
+        let mut finfo = [0u8; 80];
+        unsafe {
+            if libc::ioctl(fd, FBIOGET_VSCREENINFO as _, vinfo.as_mut_ptr()) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(fd, FBIOGET_FSCREENINFO as _, finfo.as_mut_ptr()) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let xres = vinfo[0] as usize;
+        let yres = vinfo[1] as usize;
+        let bpp = vinfo[6] as usize;
+        // fb_fix_screeninfo: line_length is a __u32 at byte offset 48.
+        let line_length = u32::from_ne_bytes(finfo[48..52].try_into().unwrap()) as usize;
+        let smem_len = u32::from_ne_bytes(finfo[24..28].try_into().unwrap()) as usize;
+        let len = if smem_len > 0 { smem_len } else { line_length * yres };
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Keep the fd alive for the lifetime of the mapping.
+        std::mem::forget(file);
+        Ok(Fb {
+            ptr: ptr as *mut u8,
+            len,
+            xres,
+            yres,
+            bpp,
+            line_length,
+            rotated: xres == 480 && yres == 1920,
+        })
+    }
+
+    fn logical_size(&self) -> (usize, usize) {
+        if self.rotated {
+            (1920, 480)
+        } else {
+            (self.xres, self.yres)
+        }
+    }
+
+    /// Copy the logical XRGB8888 back buffer to the panel.
+    fn flush(&self, back: &[u32]) {
+        let (lw, lh) = self.logical_size();
+        unsafe {
+            for y in 0..lh {
+                for x in 0..lw {
+                    let px = back[y * lw + x];
+                    let (fx, fy) = if self.rotated {
+                        (y, lw - 1 - x)
+                    } else {
+                        (x, y)
+                    };
+                    let off = fy * self.line_length + fx * (self.bpp / 8);
+                    if off + 4 > self.len {
+                        continue;
+                    }
+                    match self.bpp {
+                        32 => {
+                            let dst = self.ptr.add(off) as *mut u32;
+                            *dst = px;
+                        }
+                        16 => {
+                            let r = ((px >> 16) & 0xff) as u16;
+                            let g = ((px >> 8) & 0xff) as u16;
+                            let b = (px & 0xff) as u16;
+                            let v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+                            let dst = self.ptr.add(off) as *mut u16;
+                            *dst = v;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- canvas
+
+struct Canvas {
+    w: usize,
+    h: usize,
+    px: Vec<u32>,
+}
+
+fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    (r << 16) | (g << 8) | b
+}
+
+impl Canvas {
+    fn new(w: usize, h: usize) -> Canvas {
+        Canvas { w, h, px: vec![0; w * h] }
+    }
+    fn set(&mut self, x: i32, y: i32, c: u32) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            self.px[y as usize * self.w + x as usize] = c;
+        }
+    }
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                self.set(xx, yy, c);
+            }
+        }
+    }
+    fn circle(&mut self, cx: i32, cy: i32, r: i32, c: u32) {
+        for yy in (cy - r)..=(cy + r) {
+            for xx in (cx - r)..=(cx + r) {
+                let dx = xx - cx;
+                let dy = yy - cy;
+                if dx * dx + dy * dy <= r * r {
+                    self.set(xx, yy, c);
+                }
+            }
+        }
+    }
+    fn ellipse(&mut self, cx: i32, cy: i32, rx: i32, ry: i32, c: u32) {
+        if rx <= 0 || ry <= 0 {
+            return;
+        }
+        for yy in (cy - ry)..=(cy + ry) {
+            for xx in (cx - rx)..=(cx + rx) {
+                let dx = (xx - cx) as i64;
+                let dy = (yy - cy) as i64;
+                let v = dx * dx * (ry as i64) * (ry as i64)
+                    + dy * dy * (rx as i64) * (rx as i64);
+                if v <= (rx as i64) * (rx as i64) * (ry as i64) * (ry as i64) {
+                    self.set(xx, yy, c);
+                }
+            }
+        }
+    }
+    fn triangle(&mut self, a: (i32, i32), b: (i32, i32), c: (i32, i32), col: u32) {
+        let minx = a.0.min(b.0).min(c.0);
+        let maxx = a.0.max(b.0).max(c.0);
+        let miny = a.1.min(b.1).min(c.1);
+        let maxy = a.1.max(b.1).max(c.1);
+        let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+        if area == 0 {
+            return;
+        }
+        for y in miny..=maxy {
+            for x in minx..=maxx {
+                let w0 = (b.0 - x) * (c.1 - y) - (b.1 - y) * (c.0 - x);
+                let w1 = (c.0 - x) * (a.1 - y) - (c.1 - y) * (a.0 - x);
+                let w2 = (a.0 - x) * (b.1 - y) - (a.1 - y) * (b.0 - x);
+                let inside = if area > 0 {
+                    w0 >= 0 && w1 >= 0 && w2 >= 0
+                } else {
+                    w0 <= 0 && w1 <= 0 && w2 <= 0
+                };
+                if inside {
+                    self.set(x, y, col);
+                }
+            }
+        }
+    }
+    /// 3x5 pixel font, scale factor s.
+    fn text(&mut self, x: i32, y: i32, s: i32, c: u32, text: &str) {
+        let mut cx = x;
+        for ch in text.chars() {
+            let glyph = glyph(ch);
+            for row in 0..5 {
+                for col in 0..3 {
+                    if (glyph[row as usize] >> (2 - col)) & 1 == 1 {
+                        self.rect(cx + col * s, y + row * s, s, s, c);
+                    }
+                }
+            }
+            cx += 4 * s;
+        }
+    }
+}
+
+fn glyph(ch: char) -> [u8; 5] {
+    match ch {
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b101, 0b101, 0b101],
+        'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b010, 0b001],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b010, 0b010, 0b010, 0b010],
+        '2' => [0b110, 0b001, 0b010, 0b100, 0b111],
+        '3' => [0b110, 0b001, 0b010, 0b001, 0b110],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b110, 0b001, 0b110],
+        '6' => [0b011, 0b100, 0b110, 0b101, 0b010],
+        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
+        '8' => [0b010, 0b101, 0b010, 0b101, 0b010],
+        '9' => [0b010, 0b101, 0b011, 0b001, 0b110],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
+        _ => [0b000, 0b000, 0b000, 0b000, 0b000],
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+/// evdev touch reader (Protocol A/B mix): tracks the latest touch point.
+/// The FJ1 touch driver reports logical 1920x480 coordinates.
+struct Touch {
+    file: Option<File>,
+    x: i32,
+    y: i32,
+    down: bool,
+    cur_x: i32,
+    cur_y: i32,
+    cur_down: bool,
+}
+
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+const BTN_TOUCH: u16 = 330;
+const ABS_X: u16 = 0;
+const ABS_Y: u16 = 1;
+const ABS_MT_POSITION_X: u16 = 53;
+const ABS_MT_POSITION_Y: u16 = 54;
+
+impl Touch {
+    fn open(path: &str) -> Touch {
+        let file = OpenOptions::new().read(true).open(path).ok();
+        if let Some(f) = &file {
+            let fd = f.as_raw_fd();
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        Touch { file, x: -1, y: -1, down: false, cur_x: -1, cur_y: -1, cur_down: false }
+    }
+
+    fn poll(&mut self) {
+        let Some(f) = &mut self.file else { return };
+        let mut buf = [0u8; 24 * 64];
+        let Ok(n) = f.read(&mut buf) else { return };
+        let events = n / 24;
+        for i in 0..events {
+            let e = &buf[i * 24..(i + 1) * 24];
+            let ty = u16::from_ne_bytes(e[16..18].try_into().unwrap());
+            let code = u16::from_ne_bytes(e[18..20].try_into().unwrap());
+            let value = i32::from_ne_bytes(e[20..24].try_into().unwrap());
+            match (ty, code) {
+                (EV_ABS, ABS_MT_POSITION_X) | (EV_ABS, ABS_X) => self.cur_x = value,
+                (EV_ABS, ABS_MT_POSITION_Y) | (EV_ABS, ABS_Y) => self.cur_y = value,
+                (EV_KEY, BTN_TOUCH) => self.cur_down = value != 0,
+                (EV_SYN, 0) => {
+                    if self.cur_x >= 0 {
+                        self.x = self.cur_x;
+                    }
+                    if self.cur_y >= 0 {
+                        self.y = self.cur_y;
+                    }
+                    self.down = self.cur_down;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fj1controld
+
+/// Minimal fj1controld client (127.0.0.1:4771). Frames are a 4-byte
+/// big-endian length plus a Protocol Buffers ControlMessage; field
+/// numbers follow docs/control_protocol.proto: kind=1, event=4,
+/// target=5, value=6 (sint32, zigzag). Only CONTROL_VALUE events are
+/// consumed here. ADC targets: 1 = crossfader (left 0 .. right 4095),
+/// 2 / 3 = channel faders L / R (near 0 .. far 4095).
+mod fj1 {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    pub const ADC_CROSSFADER: u32 = 1;
+    pub const ADC_VOL_L: u32 = 2;
+    pub const ADC_VOL_R: u32 = 3;
+
+    const KIND_EVENT: u32 = 3;
+    const EVENT_CONTROL_VALUE: u32 = 1;
+    /// A fader counts as "in use" once it moves this far from the
+    /// value it had when the connection started (the service resends
+    /// all current ADC values on connect, so a resting fader must not
+    /// grab the ship on its own).
+    const ENGAGE_DELTA: i32 = 60; // ~1.5% of the 0..4095 range
+
+    #[derive(Default)]
+    pub struct State {
+        pub connected: bool,
+        pub cross: Option<i32>,
+        pub vol_l: Option<i32>,
+        pub vol_r: Option<i32>,
+        base_cross: Option<i32>,
+        base_vol_l: Option<i32>,
+        base_vol_r: Option<i32>,
+        pub cross_engaged: bool,
+        pub vol_engaged: bool,
+        vol_from_r: bool,
+    }
+
+    impl State {
+        fn on_control_value(&mut self, target: u32, value: i32) {
+            let value = value.clamp(0, 4095);
+            match target {
+                ADC_CROSSFADER => {
+                    let base = *self.base_cross.get_or_insert(value);
+                    if (value - base).abs() > ENGAGE_DELTA {
+                        self.cross_engaged = true;
+                    }
+                    self.cross = Some(value);
+                }
+                ADC_VOL_L | ADC_VOL_R => {
+                    let from_r = target == ADC_VOL_R;
+                    let base = if from_r {
+                        *self.base_vol_r.get_or_insert(value)
+                    } else {
+                        *self.base_vol_l.get_or_insert(value)
+                    };
+                    if (value - base).abs() > ENGAGE_DELTA {
+                        self.vol_engaged = true;
+                        self.vol_from_r = from_r;
+                    }
+                    if from_r {
+                        self.vol_r = Some(value);
+                    } else {
+                        self.vol_l = Some(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// Ship target x from the crossfader, once it has been moved.
+        pub fn target_x(&self, w: i32) -> Option<i32> {
+            if !self.cross_engaged {
+                return None;
+            }
+            self.cross.map(|v| 40 + v * (w - 120) / 4095)
+        }
+
+        /// Ship target y from the most recently moved channel fader
+        /// (far end 4095 = top of the screen), once one has moved.
+        pub fn target_y(&self, h: i32) -> Option<i32> {
+            if !self.vol_engaged {
+                return None;
+            }
+            let v = if self.vol_from_r { self.vol_r } else { self.vol_l }?;
+            Some(30 + (4095 - v) * (h - 60) / 4095)
+        }
+    }
+
+    #[derive(Default, Debug, PartialEq)]
+    pub struct Message {
+        pub kind: u32,
+        pub event: u32,
+        pub target: u32,
+        pub value: i32,
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut result: u64 = 0;
+        let mut shift = 0;
+        loop {
+            let b = *buf.get(*pos)?;
+            *pos += 1;
+            result |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return Some(result);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return None;
+            }
+        }
+    }
+
+    /// Decode one ControlMessage payload. Unknown fields are skipped.
+    pub fn decode(buf: &[u8]) -> Message {
+        let mut m = Message::default();
+        let mut pos = 0;
+        while pos < buf.len() {
+            let Some(key) = read_varint(buf, &mut pos) else { break };
+            let field = (key >> 3) as u32;
+            match key & 7 {
+                0 => {
+                    let Some(v) = read_varint(buf, &mut pos) else { break };
+                    match field {
+                        1 => m.kind = v as u32,
+                        4 => m.event = v as u32,
+                        5 => m.target = v as u32,
+                        6 => m.value = ((v >> 1) as i64 ^ -((v & 1) as i64)) as i32,
+                        _ => {}
+                    }
+                }
+                2 => {
+                    let Some(len) = read_varint(buf, &mut pos) else { break };
+                    pos = pos.saturating_add(len as usize);
+                }
+                1 => pos += 8,
+                5 => pos += 4,
+                _ => break,
+            }
+        }
+        m
+    }
+
+    /// Run the receive loop forever, reconnecting after a drop.
+    pub fn run(state: Arc<Mutex<State>>) {
+        loop {
+            if let Ok(mut stream) = TcpStream::connect("127.0.0.1:4771") {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                {
+                    let mut s = state.lock().unwrap();
+                    *s = State::default();
+                    s.connected = true;
+                }
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 2048];
+                'recv: loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break 'recv,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            loop {
+                                if buf.len() < 4 {
+                                    break;
+                                }
+                                let len = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
+                                if len == 0 || len > 4096 {
+                                    buf.clear();
+                                    break;
+                                }
+                                if buf.len() < 4 + len {
+                                    break;
+                                }
+                                let msg = decode(&buf[4..4 + len]);
+                                buf.drain(..4 + len);
+                                if msg.kind == KIND_EVENT && msg.event == EVENT_CONTROL_VALUE {
+                                    state.lock().unwrap().on_control_value(msg.target, msg.value);
+                                }
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            continue 'recv;
+                        }
+                        Err(_) => break 'recv,
+                    }
+                }
+                let mut s = state.lock().unwrap();
+                *s = State::default();
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    pub fn spawn() -> Arc<Mutex<State>> {
+        let state = Arc::new(Mutex::new(State::default()));
+        let worker = state.clone();
+        std::thread::spawn(move || run(worker));
+        state
+    }
+}
+
+// ---------------------------------------------------------------- game
+
+const W: i32 = 1920;
+const H: i32 = 480;
+
+#[derive(Clone, Copy)]
+struct Bullet {
+    x: f32,
+    y: f32,
+    vx: f32,
+    alive: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Fish {
+    x: f32,
+    y: f32,
+    phase: f32,
+    hp: i32,
+    alive: bool,
+    boss: bool,
+    flash: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Particle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+    alive: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Bubble {
+    x: f32,
+    y: f32,
+    r: f32,
+    speed: f32,
+    layer: f32,
+}
+
+struct Game {
+    t: f32,
+    ship_x: f32,
+    ship_y: f32,
+    fire_cd: f32,
+    spawn_cd: f32,
+    boss_cd: f32,
+    score: u32,
+    bullets: Vec<Bullet>,
+    fishes: Vec<Fish>,
+    particles: Vec<Particle>,
+    bubbles: Vec<Bubble>,
+    rng: u32,
+}
+
+impl Game {
+    fn new() -> Game {
+        let mut g = Game {
+            t: 0.0,
+            ship_x: 200.0,
+            ship_y: 240.0,
+            fire_cd: 0.0,
+            spawn_cd: 1.0,
+            boss_cd: 12.0,
+            score: 0,
+            bullets: Vec::new(),
+            fishes: Vec::new(),
+            particles: Vec::new(),
+            bubbles: Vec::new(),
+            rng: 0x12345678,
+        };
+        for i in 0..90 {
+            let layer = (i % 3) as f32;
+            let x = g.rand() * W as f32;
+            let y = g.rand() * H as f32;
+            g.bubbles.push(Bubble { x, y, r: 1.0 + layer, speed: 30.0 + layer * 55.0, layer });
+        }
+        g
+    }
+
+    fn rand(&mut self) -> f32 {
+        // xorshift32
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (x % 10000) as f32 / 10000.0
+    }
+
+    fn explode(&mut self, x: f32, y: f32, n: usize, col_spread: f32) {
+        for _ in 0..n {
+            let a = self.rand() * std::f32::consts::TAU;
+            let sp = 40.0 + self.rand() * 160.0 * col_spread;
+            let life = 0.5 + self.rand() * 0.6;
+            self.particles.push(Particle { x, y, vx: a.cos() * sp, vy: a.sin() * sp, life, alive: true });
+        }
+    }
+
+    fn update(&mut self, dt: f32, ctrl_x: Option<i32>, ctrl_y: Option<i32>) {
+        self.t += dt;
+
+        // Ship: each axis follows its control (touch or fader) when
+        // one is active, otherwise that axis flies the autopilot wave.
+        let tx = ctrl_x.map(|x| x as f32).unwrap_or(220.0 + (self.t * 0.4).sin() * 60.0);
+        let ty = ctrl_y.map(|y| y as f32).unwrap_or(240.0 + (self.t * 0.9).sin() * 130.0);
+        let k = (dt * 10.0).min(1.0);
+        self.ship_x += (tx - self.ship_x) * k;
+        self.ship_y += (ty - self.ship_y) * k;
+        self.ship_x = self.ship_x.clamp(40.0, W as f32 - 80.0);
+        self.ship_y = self.ship_y.clamp(30.0, H as f32 - 30.0);
+
+        // Background bubbles drift left (parallax) and wrap around.
+        let wrap_y: Vec<f32> = (0..self.bubbles.len()).map(|_| self.rand() * H as f32).collect();
+        for (i, b) in self.bubbles.iter_mut().enumerate() {
+            b.x -= b.speed * dt;
+            if b.x < -4.0 {
+                b.x = W as f32 + 4.0;
+                b.y = wrap_y[i];
+            }
+        }
+
+        // Auto fire.
+        self.fire_cd -= dt;
+        if self.fire_cd <= 0.0 {
+            self.fire_cd = 0.13;
+            self.bullets.push(Bullet {
+                x: self.ship_x + 34.0,
+                y: self.ship_y,
+                vx: 900.0,
+                alive: true,
+            });
+        }
+        for b in &mut self.bullets {
+            b.x += b.vx * dt;
+            if b.x > W as f32 + 20.0 {
+                b.alive = false;
+            }
+        }
+
+        // Spawn small fish.
+        self.spawn_cd -= dt;
+        if self.spawn_cd <= 0.0 {
+            self.spawn_cd = 0.9 + self.rand() * 1.4;
+            let fy = 60.0 + self.rand() * (H as f32 - 120.0);
+            let phase = self.rand() * std::f32::consts::TAU;
+            self.fishes.push(Fish {
+                x: W as f32 + 60.0,
+                y: fy,
+                phase,
+                hp: 3,
+                alive: true,
+                boss: false,
+                flash: 0.0,
+            });
+        }
+
+        // Boss cycle.
+        self.boss_cd -= dt;
+        if self.boss_cd <= 0.0 && !self.fishes.iter().any(|f| f.boss && f.alive) {
+            self.fishes.push(Fish {
+                x: W as f32 + 320.0,
+                y: H as f32 / 2.0,
+                phase: 0.0,
+                hp: 220,
+                alive: true,
+                boss: true,
+                flash: 0.0,
+            });
+            self.boss_cd = 30.0;
+        }
+
+        // Move fish, collide with bullets and the ship.
+        // Explosions and score are applied after the loop (borrow rules).
+        let ship = (self.ship_x, self.ship_y);
+        let mut explosions: Vec<(f32, f32, usize, f32)> = Vec::new();
+        let mut gained: u32 = 0;
+        for f in &mut self.fishes {
+            if !f.alive {
+                continue;
+            }
+            if f.boss {
+                let target_x = W as f32 - 330.0;
+                if f.x > target_x {
+                    f.x -= 130.0 * dt;
+                } else {
+                    f.y = H as f32 / 2.0 + (self.t * 0.55).sin() * 110.0;
+                }
+            } else {
+                f.x -= 190.0 * dt;
+                f.y += (self.t * 3.0 + f.phase).sin() * 34.0 * dt;
+            }
+            if f.x < -360.0 {
+                f.alive = false;
+                continue;
+            }
+            f.flash = (f.flash - dt).max(0.0);
+            let (rx, ry) = if f.boss { (300.0, 95.0) } else { (46.0, 17.0) };
+            for b in &mut self.bullets {
+                if !b.alive {
+                    continue;
+                }
+                let dx = (b.x - f.x) / rx;
+                let dy = (b.y - f.y) / ry;
+                if dx * dx + dy * dy <= 1.0 {
+                    b.alive = false;
+                    f.hp -= 1;
+                    f.flash = 0.06;
+                    if f.hp <= 0 {
+                        f.alive = false;
+                        gained += if f.boss { 5000 } else { 100 };
+                        let n = if f.boss { 90 } else { 14 };
+                        explosions.push((f.x, f.y, n, if f.boss { 1.6 } else { 1.0 }));
+                    }
+                    break;
+                }
+            }
+            // Ship contact: small push-back of the fish, no death in scaffold.
+            let dx = f.x - ship.0;
+            let dy = f.y - ship.1;
+            if dx * dx + dy * dy < 52.0 * 52.0 && !f.boss {
+                f.alive = false;
+                explosions.push((f.x, f.y, 10, 1.0));
+            }
+        }
+        self.score += gained;
+        for (x, y, n, spread) in explosions {
+            self.explode(x, y, n, spread);
+        }
+
+        for p in &mut self.particles {
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= dt;
+            if p.life <= 0.0 {
+                p.alive = false;
+            }
+        }
+
+        self.bullets.retain(|b| b.alive);
+        self.fishes.retain(|f| f.alive);
+        self.particles.retain(|p| p.alive);
+    }
+
+    fn draw_fish(c: &mut Canvas, f: &Fish) {
+        let (x, y) = (f.x as i32, f.y as i32);
+        let base = if f.flash > 0.0 {
+            rgb(255, 255, 255)
+        } else if f.boss {
+            rgb(214, 69, 65)
+        } else {
+            rgb(240, 145, 60)
+        };
+        let dark = if f.flash > 0.0 {
+            rgb(255, 255, 255)
+        } else if f.boss {
+            rgb(150, 40, 40)
+        } else {
+            rgb(180, 100, 40)
+        };
+        if f.boss {
+            // Long body: the whole point of a 1920-wide screen.
+            c.ellipse(x, y, 300, 95, base);
+            c.triangle((x + 260, y), (x + 390, y - 105), (x + 390, y + 105), dark);
+            c.triangle((x - 40, y - 80), (x + 60, y - 150), (x + 130, y - 70), dark);
+            c.circle(x - 215, y - 22, 15, rgb(255, 255, 255));
+            c.circle(x - 215, y - 22, 7, rgb(20, 20, 30));
+            // HP bar
+            let w = 620;
+            c.rect(x - w / 2, 18, w, 10, rgb(40, 40, 60));
+            let hpw = (w as f32 * (f.hp as f32 / 220.0)) as i32;
+            if hpw > 0 {
+                c.rect(x - w / 2, 18, hpw, 10, rgb(255, 90, 80));
+            }
+            c.text(x - 60, 36, 3, rgb(255, 200, 180), "BOSS");
+        } else {
+            c.ellipse(x, y, 46, 17, base);
+            c.triangle((x + 38, y), (x + 62, y - 18), (x + 62, y + 18), dark);
+            c.circle(x - 30, y - 4, 4, rgb(20, 20, 30));
+        }
+    }
+
+    fn draw(&self, c: &mut Canvas, ctrl_label: &str) {
+        // Deep-sea gradient.
+        for y in 0..H {
+            let t = y as f32 / H as f32;
+            let col = rgb(
+                (4.0 + 6.0 * t) as u32,
+                (16.0 + 22.0 * t) as u32,
+                (38.0 + 30.0 * t) as u32,
+            );
+            c.rect(0, y, W, 1, col);
+        }
+        // Bubbles / particles of light.
+        for b in &self.bubbles {
+            let col = match b.layer as i32 {
+                0 => rgb(24, 60, 96),
+                1 => rgb(36, 88, 132),
+                _ => rgb(60, 130, 180),
+            };
+            c.circle(b.x as i32, b.y as i32, b.r as i32, col);
+        }
+
+        // Ship: slim dart built from triangles.
+        let (sx, sy) = (self.ship_x as i32, self.ship_y as i32);
+        c.triangle((sx - 36, sy + 14), (sx + 40, sy), (sx - 36, sy - 14), rgb(120, 220, 255));
+        c.triangle((sx - 30, sy + 20), (sx - 6, sy + 2), (sx - 38, sy + 2), rgb(70, 150, 210));
+        c.triangle((sx - 30, sy - 20), (sx - 6, sy - 2), (sx - 38, sy - 2), rgb(70, 150, 210));
+        c.circle(sx + 8, sy, 5, rgb(230, 250, 255));
+        // Engine glow
+        let glow = 8 + ((self.t * 20.0).sin() * 3.0) as i32;
+        c.circle(sx - 42, sy, glow.max(3), rgb(255, 170, 60));
+
+        // Bullets.
+        for b in &self.bullets {
+            c.rect(b.x as i32 - 8, b.y as i32 - 2, 16, 4, rgb(255, 230, 120));
+        }
+
+        // Fish.
+        for f in &self.fishes {
+            Self::draw_fish(c, f);
+        }
+
+        // Particles.
+        for p in &self.particles {
+            c.circle(p.x as i32, p.y as i32, 3, rgb(255, 190, 90));
+        }
+
+        // HUD.
+        let score = format!("SCORE {:06}", self.score);
+        c.text(24, 16, 4, rgb(200, 235, 255), &score);
+        if !ctrl_label.is_empty() {
+            c.text(24, H - 28, 3, rgb(120, 180, 220), ctrl_label);
+        }
+        if self.t < 4.0 {
+            c.text(W / 2 - 330, 60, 9, rgb(160, 225, 255), "WIDE SHOOTER");
+            c.text(W / 2 - 200, 140, 4, rgb(120, 180, 220), "FJ1 SCAFFOLD");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- selftest
+
+fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Encode a CONTROL_VALUE event frame the way fj1controld sends it.
+fn encode_control_value_frame(target: u32, value: i32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_varint(&mut payload, 1 << 3); // field 1: kind
+    push_varint(&mut payload, 3); // EVENT
+    push_varint(&mut payload, 4 << 3); // field 4: event
+    push_varint(&mut payload, 1); // CONTROL_VALUE
+    push_varint(&mut payload, 5 << 3); // field 5: target
+    push_varint(&mut payload, target as u64);
+    push_varint(&mut payload, 6 << 3); // field 6: value (sint32)
+    push_varint(&mut payload, ((value << 1) ^ (value >> 31)) as u32 as u64); // zigzag
+    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+fn selftest() {
+    // 1. Codec round trip.
+    let frame = encode_control_value_frame(fj1::ADC_CROSSFADER, 2048);
+    let msg = fj1::decode(&frame[4..]);
+    assert_eq!(
+        msg,
+        fj1::Message { kind: 3, event: 1, target: 1, value: 2048 },
+        "codec round trip"
+    );
+    println!("selftest 1/3 ok: codec round trip");
+
+    // 2. Client against a mock fj1controld on 127.0.0.1:4771.
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:4771")
+        .expect("bind mock server (is something already on 4771?)");
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        // Connect-time resend: faders at rest.
+        s.write_all(&encode_control_value_frame(fj1::ADC_CROSSFADER, 100)).unwrap();
+        s.write_all(&encode_control_value_frame(fj1::ADC_VOL_L, 2000)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        // The player pushes the crossfader right and the channel fader up.
+        s.write_all(&encode_control_value_frame(fj1::ADC_CROSSFADER, 4000)).unwrap();
+        s.write_all(&encode_control_value_frame(fj1::ADC_VOL_L, 100)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    let state = fj1::spawn();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let ok = loop {
+        {
+            let s = state.lock().unwrap();
+            if s.cross_engaged && s.vol_engaged && s.cross == Some(4000) && s.vol_l == Some(100) {
+                break true;
+            }
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(ok, "client did not pick up the mock fader moves");
+    let (tx, ty) = {
+        let s = state.lock().unwrap();
+        (s.target_x(W), s.target_y(H))
+    };
+    println!("selftest 2/3 ok: mock faders engaged, target = ({:?}, {:?})", tx, ty);
+    assert!(tx.unwrap() > 1700 && ty.unwrap() > 400, "fader mapping range");
+    let _ = server.join();
+
+    // 3. The ship actually flies to the fader target.
+    let mut game = Game::new();
+    let dt = 1.0 / 60.0;
+    for _ in 0..120 {
+        game.update(dt, tx, ty);
+    }
+    assert!(
+        (game.ship_x - tx.unwrap() as f32).abs() < 5.0
+            && (game.ship_y - ty.unwrap() as f32).abs() < 5.0,
+        "ship did not reach the fader target: ship=({}, {}), target=({:?}, {:?})",
+        game.ship_x,
+        game.ship_y,
+        tx,
+        ty
+    );
+    println!("selftest 3/3 ok: ship reached the fader target");
+    println!("selftest PASS");
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--selftest") {
+        selftest();
+        return;
+    }
+    let headless = args.iter().position(|a| a == "--headless").map(|i| {
+        args.get(i + 1)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(600)
+    });
+
+    let mut game = Game::new();
+
+    if let Some(frames) = headless {
+        let dt = 1.0 / 60.0;
+        for _ in 0..frames {
+            game.update(dt, None, None);
+        }
+        let mut canvas = Canvas::new(W as usize, H as usize);
+        game.draw(&mut canvas, "");
+        if let Some(i) = args.iter().position(|a| a == "--ppm") {
+            if let Some(path) = args.get(i + 1) {
+                let mut out = format!("P6\n{} {}\n255\n", canvas.w, canvas.h).into_bytes();
+                for p in &canvas.px {
+                    out.push((p >> 16) as u8);
+                    out.push((p >> 8) as u8);
+                    out.push(*p as u8);
+                }
+                std::fs::write(path, out).expect("write ppm");
+                println!("wrote screenshot: {path}");
+            }
+        }
+        println!(
+            "headless ok: {} frames, score={}, bullets={}, fishes={}, particles={}",
+            frames,
+            game.score,
+            game.bullets.len(),
+            game.fishes.len(),
+            game.particles.len()
+        );
+        return;
+    }
+
+    let fb = match Fb::open("/dev/fb0") {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("cannot open /dev/fb0: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (lw, lh) = fb.logical_size();
+    if (lw, lh) != (1920, 480) {
+        eprintln!("warning: logical size is {lw}x{lh}, game is tuned for 1920x480");
+    }
+    let mut canvas = Canvas::new(lw, lh);
+    let mut touch = Touch::open("/dev/input/event2");
+    let fj1_state = fj1::spawn();
+
+    let mut last = Instant::now();
+    loop {
+        let now = Instant::now();
+        let mut dt = now.duration_since(last).as_secs_f32();
+        last = now;
+        if dt > 0.05 {
+            dt = 0.05;
+        }
+        touch.poll();
+        // Touch wins while a finger is down; otherwise any fader that
+        // has actually been moved steers its axis.
+        let (ctrl_x, ctrl_y, label) = if touch.down && touch.x >= 0 {
+            (Some(touch.x), Some(touch.y), "TOUCH")
+        } else {
+            let s = fj1_state.lock().unwrap();
+            let label = if s.cross_engaged || s.vol_engaged {
+                "FADER"
+            } else if s.connected {
+                "AUTO - MOVE A FADER OR TOUCH"
+            } else {
+                "AUTO"
+            };
+            (s.target_x(W), s.target_y(H), label)
+        };
+        game.update(dt, ctrl_x, ctrl_y);
+        game.draw(&mut canvas, label);
+        fb.flush(&canvas.px);
+        let elapsed = Instant::now().duration_since(now);
+        let target = Duration::from_micros(16_666);
+        if elapsed < target {
+            std::thread::sleep(target - elapsed);
+        }
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "Wide Shooter",
+  "version": "0.2.0",
+  "author": "Lyre3 Games",
+  "entrypoint": "app/start",
+  "icon": "icon.bmp"
+}
