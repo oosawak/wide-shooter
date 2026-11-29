@@ -8,7 +8,13 @@
 //! FJ1's own faders steer it too - crossfader for left/right, channel
 //! fader for up/down - via fj1controld CONTROL_VALUE events. Touch
 //! wins while a finger is down; faders take over once they have
-//! actually been moved. Sound is still a stub for the next step.
+//! actually been moved.
+//!
+//! Sound (added 2026-11-29): synthesized effects (shot / hit /
+//! explosion) rendered at 48 kHz and played through the ALSA kernel
+//! interface directly, since a static musl binary cannot link the
+//! machine's glibc libasound. The ALSA path is unverified on real
+//! hardware; `--wav out.wav` renders the same effects offline.
 //!
 //! Run modes:
 //!   (no args)      normal: open /dev/fb0 and /dev/input/event2
@@ -544,6 +550,389 @@ mod fj1 {
     }
 }
 
+// ---------------------------------------------------------------- sound
+
+/// Synthesized sound effects plus an ALSA output thread.
+///
+/// The synth/mixer is plain sample math (48 kHz stereo) and is also
+/// used offline by `--wav`. Playback on the FJ1 goes straight to the
+/// ALSA kernel interface (/dev/snd/pcmC*n*D0p + PCM ioctls) because
+/// the binary is a static musl build and cannot link the machine's
+/// glibc libasound. If no usable device is found, the game simply
+/// runs silent. Speaker card is S32_LE, the other outputs S16_LE
+/// (per the SDK's audio-test).
+mod sound {
+    use std::collections::VecDeque;
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+    use std::sync::{Arc, Mutex};
+
+    pub const RATE: u32 = 48_000;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Sfx {
+        Shot,
+        Hit,
+        Explosion,
+        BossExplosion,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Voice {
+        kind: Sfx,
+        pos: u32, // samples since start
+        seed: u32,
+    }
+
+    impl Voice {
+        fn duration(&self) -> u32 {
+            match self.kind {
+                Sfx::Shot => RATE / 10,          // 0.10 s
+                Sfx::Hit => RATE / 25,           // 0.04 s
+                Sfx::Explosion => RATE / 3,      // 0.33 s
+                Sfx::BossExplosion => RATE,      // 1.0 s
+            }
+        }
+        fn sample(&mut self) -> f32 {
+            let t = self.pos as f32 / RATE as f32;
+            let dur = self.duration() as f32 / RATE as f32;
+            let k = (t / dur).min(1.0); // 0..1 (voices may be sampled past their end within a chunk)
+            let mut rng = self.seed;
+            let mut noise = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                self.seed = rng;
+                (rng % 20000) as f32 / 10000.0 - 1.0
+            };
+            let v = match self.kind {
+                Sfx::Shot => {
+                    let f = 900.0 - 650.0 * k;
+                    let ph = 2.0 * std::f32::consts::PI * f * t;
+                    let sq = if ph.sin() >= 0.0 { 1.0 } else { -1.0 };
+                    sq * 0.22 * (1.0 - k).powf(1.5)
+                }
+                Sfx::Hit => noise() * 0.16 * (1.0 - k) * (1.0 - k),
+                Sfx::Explosion | Sfx::BossExplosion => {
+                    let big = self.kind == Sfx::BossExplosion;
+                    let gain = if big { 0.75 } else { 0.5 };
+                    let n = noise();
+                    let f = 160.0 - 110.0 * k;
+                    let boom = (2.0 * std::f32::consts::PI * f * t).sin() * 0.6;
+                    (n * 0.7 + boom) * gain * (1.0 - k).powf(1.2)
+                }
+            };
+            self.pos += 1;
+            v
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Mixer {
+        voices: Vec<Voice>,
+        seed: u32,
+        lp: f32,
+    }
+
+    impl Mixer {
+        pub fn new() -> Mixer {
+            Mixer { voices: Vec::new(), seed: 0x9e3779b9, lp: 0.0 }
+        }
+        pub fn trigger(&mut self, sfx: Sfx) {
+            self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if self.voices.len() < 24 {
+                self.voices.push(Voice { kind: sfx, pos: 0, seed: self.seed });
+            }
+        }
+        /// Render interleaved stereo i16 samples (mono effects, both ears).
+        pub fn render(&mut self, out: &mut [i16]) {
+            let frames = out.len() / 2;
+            for i in 0..frames {
+                let mut acc = 0.0f32;
+                for v in &mut self.voices {
+                    acc += v.sample();
+                }
+                // Gentle smoothing to take the edge off the noise bursts.
+                self.lp += 0.5 * (acc - self.lp);
+                let mixed = (acc + self.lp) * 0.5;
+                let s = (mixed.clamp(-1.0, 1.0) * 32767.0) as i16;
+                out[i * 2] = s;
+                out[i * 2 + 1] = s;
+            }
+            self.voices.retain(|v| v.pos < v.duration());
+        }
+    }
+
+    pub type Queue = Arc<Mutex<VecDeque<Sfx>>>;
+
+    pub fn new_queue() -> Queue {
+        Arc::new(Mutex::new(VecDeque::new()))
+    }
+
+    // ------------------------------------------------------------ ALSA raw
+
+    #[repr(C)]
+    struct HwParams {
+        flags: u32,
+        masks: [[u32; 8]; 3],
+        mres: [[u32; 8]; 5],
+        intervals: [[u32; 3]; 12], // min, max, flags
+        ires: [[u32; 3]; 9],
+        rmask: u32,
+        cmask: u32,
+        info: u32,
+        msbits: u32,
+        rate_num: u32,
+        rate_den: u32,
+        fifo_size: u64,
+        reserved: [u8; 64],
+    }
+
+    #[repr(C)]
+    struct SwParams {
+        tstamp_mode: i32,
+        period_step: u32,
+        sleep_min: u32,
+        avail_min: u64,
+        xfer_align: u64,
+        start_threshold: u64,
+        stop_threshold: u64,
+        silence_threshold: u64,
+        silence_size: u64,
+        boundary: u64,
+        proto: u32,
+        tstamp_type: u32,
+        reserved: [u8; 56],
+    }
+
+    fn ioctl_req(dir: u64, size: u64, nr: u64) -> u64 {
+        (dir << 30) | (size << 16) | ((b'A' as u64) << 8) | nr
+    }
+
+    /// Find a playback card: speaker (tas5805m, S32_LE) first, then
+    /// line out (spi32766) and headphones (tlv320aic3x), both S16_LE.
+    fn find_card() -> Option<(u32, bool)> {
+        let mut text = String::new();
+        File::open("/proc/asound/cards").ok()?.read_to_string(&mut text).ok()?;
+        let mut current: Option<u32> = None;
+        let mut found: Vec<(u32, i32, bool)> = Vec::new(); // card, priority, s32
+        for line in text.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix(|c: char| c.is_ascii_digit()) {
+                let _ = rest;
+            }
+            // Card header lines look like: " 0 [id ]: driver - name"
+            let mut parts = t.splitn(2, ' ');
+            if let Ok(n) = parts.next().unwrap_or("").parse::<u32>() {
+                if t.contains('[') {
+                    current = Some(n);
+                }
+            }
+            if let Some(card) = current {
+                if line.contains("tas5805m") {
+                    found.push((card, 0, true));
+                } else if line.contains("spi32766") {
+                    found.push((card, 1, false));
+                } else if line.contains("tlv320aic3x") {
+                    found.push((card, 2, false));
+                }
+            }
+        }
+        found.sort_by_key(|f| f.1);
+        found.first().map(|f| (f.0, f.2))
+    }
+
+    struct AlsaOut {
+        file: File,
+        s32: bool,
+    }
+
+    impl AlsaOut {
+        fn open() -> Option<AlsaOut> {
+            let (card, s32) = find_card().or(Some((0, false)))?;
+            let path = format!("/dev/snd/pcmC{card}D0p");
+            let file = std::fs::OpenOptions::new().write(true).open(&path).ok()?;
+            let fd = file.as_raw_fd();
+            unsafe {
+                // PVERSION (informational; also confirms the node talks ALSA)
+                let mut version: i32 = 0;
+                if libc::ioctl(fd, ioctl_req(2, 4, 0x00) as _, &mut version) < 0 {
+                    return None;
+                }
+                let mut hw: HwParams = std::mem::zeroed();
+                for m in &mut hw.masks {
+                    *m = [0xffff_ffff; 8];
+                }
+                for iv in &mut hw.intervals {
+                    *iv = [0, 0xffff_ffff, 0];
+                }
+                // ACCESS = RW_INTERLEAVED (3), mask index 0
+                hw.masks[0] = [0; 8];
+                hw.masks[0][0] = 1 << 3;
+                // FORMAT: S16_LE (2) or S32_LE (10), mask index 1
+                hw.masks[1] = [0; 8];
+                hw.masks[1][0] = 1 << if s32 { 10 } else { 2 };
+                // SUBFORMAT = STD (0), mask index 2
+                hw.masks[2] = [0; 8];
+                hw.masks[2][0] = 1;
+                // CHANNELS interval index 2, RATE index 3 (param - 8)
+                hw.intervals[2] = [2, 2, 1];
+                hw.intervals[3] = [RATE, RATE, 1];
+                hw.rmask = 0xffff_ffff;
+                let req = ioctl_req(3, std::mem::size_of::<HwParams>() as u64, 0x11);
+                if libc::ioctl(fd, req as _, &mut hw) < 0 {
+                    return None;
+                }
+                let buffer_frames = hw.intervals[9][1].max(4096) as u64; // BUFFER_SIZE max
+                let mut sw: SwParams = std::mem::zeroed();
+                sw.period_step = 1;
+                sw.avail_min = 1024;
+                sw.start_threshold = 1;
+                sw.stop_threshold = buffer_frames;
+                let mut boundary = buffer_frames;
+                while boundary * 2 <= (1 << 30) {
+                    boundary *= 2;
+                }
+                sw.boundary = boundary;
+                sw.proto = version as u32;
+                let req = ioctl_req(3, std::mem::size_of::<SwParams>() as u64, 0x13);
+                if libc::ioctl(fd, req as _, &mut sw) < 0 {
+                    return None;
+                }
+                // PREPARE
+                if libc::ioctl(fd, ioctl_req(0, 0, 0x40) as _) < 0 {
+                    return None;
+                }
+            }
+            Some(AlsaOut { file, s32 })
+        }
+
+        fn prepare(&self) {
+            unsafe {
+                libc::ioctl(self.file.as_raw_fd(), ioctl_req(0, 0, 0x40) as _);
+            }
+        }
+
+        fn write_frames(&mut self, pcm16: &[i16]) {
+            let fd = self.file.as_raw_fd();
+            if self.s32 {
+                let mut buf32 = Vec::with_capacity(pcm16.len());
+                for s in pcm16 {
+                    buf32.push((*s as i32) << 16);
+                }
+                self.write_all(fd, unsafe {
+                    std::slice::from_raw_parts(buf32.as_ptr() as *const u8, buf32.len() * 4)
+                });
+            } else {
+                self.write_all(fd, unsafe {
+                    std::slice::from_raw_parts(pcm16.as_ptr() as *const u8, pcm16.len() * 2)
+                });
+            }
+        }
+
+        fn write_all(&mut self, fd: i32, mut bytes: &[u8]) {
+            let mut retried = false;
+            while !bytes.is_empty() {
+                let n = unsafe {
+                    libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len())
+                };
+                if n > 0 {
+                    bytes = &bytes[n as usize..];
+                } else if !retried {
+                    // Underrun (EPIPE) or transient error: re-prepare once.
+                    retried = true;
+                    self.prepare();
+                } else {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Playback thread: drains the effect queue into the mixer and
+    /// writes 1024-frame chunks. Without a device it just drains.
+    pub fn run(queue: Queue) {
+        let mut out = AlsaOut::open();
+        if out.is_none() {
+            eprintln!("sound: no ALSA playback device, running silent");
+        }
+        let mut mixer = Mixer::new();
+        let mut buf = vec![0i16; 1024 * 2];
+        loop {
+            {
+                let mut q = queue.lock().unwrap();
+                while let Some(sfx) = q.pop_front() {
+                    mixer.trigger(sfx);
+                }
+            }
+            mixer.render(&mut buf);
+            match &mut out {
+                Some(o) => o.write_frames(&buf),
+                None => std::thread::sleep(std::time::Duration::from_millis(21)),
+            }
+        }
+    }
+
+    pub fn spawn(queue: Queue) {
+        std::thread::spawn(move || run(queue));
+    }
+
+    /// Offline render for `--wav`: a short scripted sequence so the
+    /// effects can be auditioned on a PC.
+    pub fn render_demo_wav(path: &str) -> std::io::Result<()> {
+        let seconds = 3.0f32;
+        let total = (RATE as f32 * seconds) as usize;
+        let mut mixer = Mixer::new();
+        let mut pcm = vec![0i16; total * 2];
+        let script: [(f32, Sfx); 8] = [
+            (0.05, Sfx::Shot),
+            (0.20, Sfx::Shot),
+            (0.35, Sfx::Shot),
+            (0.55, Sfx::Hit),
+            (0.65, Sfx::Hit),
+            (0.90, Sfx::Explosion),
+            (1.50, Sfx::Shot),
+            (1.90, Sfx::BossExplosion),
+        ];
+        let chunk = 1024;
+        let mut done = 0;
+        let mut next = 0;
+        while done < total {
+            let now_sec = done as f32 / RATE as f32;
+            while next < script.len() && script[next].0 <= now_sec {
+                mixer.trigger(script[next].1);
+                next += 1;
+            }
+            let n = chunk.min(total - done);
+            mixer.render(&mut pcm[done * 2..(done + n) * 2]);
+            done += n;
+        }
+        let mut wav = Vec::new();
+        let data_len = (pcm.len() * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&RATE.to_le_bytes());
+        wav.extend_from_slice(&(RATE * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in &pcm {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, wav)
+    }
+
+    pub fn layout_check() -> (usize, usize) {
+        (std::mem::size_of::<HwParams>(), std::mem::size_of::<SwParams>())
+    }
+}
+
 // ---------------------------------------------------------------- game
 
 const W: i32 = 1920;
@@ -600,6 +989,10 @@ struct Game {
     particles: Vec<Particle>,
     bubbles: Vec<Bubble>,
     rng: u32,
+    /// Sound effects triggered since the last frame; main drains this
+    /// into the audio thread's queue.
+    sfx: Vec<sound::Sfx>,
+    last_hit_sfx: f32,
 }
 
 impl Game {
@@ -617,6 +1010,8 @@ impl Game {
             particles: Vec::new(),
             bubbles: Vec::new(),
             rng: 0x12345678,
+            sfx: Vec::new(),
+            last_hit_sfx: -1.0,
         };
         for i in 0..90 {
             let layer = (i % 3) as f32;
@@ -679,6 +1074,7 @@ impl Game {
                 vx: 900.0,
                 alive: true,
             });
+            self.sfx.push(sound::Sfx::Shot);
         }
         for b in &mut self.bullets {
             b.x += b.vx * dt;
@@ -760,6 +1156,14 @@ impl Game {
                         gained += if f.boss { 5000 } else { 100 };
                         let n = if f.boss { 90 } else { 14 };
                         explosions.push((f.x, f.y, n, if f.boss { 1.6 } else { 1.0 }));
+                        self.sfx.push(if f.boss {
+                            sound::Sfx::BossExplosion
+                        } else {
+                            sound::Sfx::Explosion
+                        });
+                    } else if self.t - self.last_hit_sfx > 0.05 {
+                        self.last_hit_sfx = self.t;
+                        self.sfx.push(sound::Sfx::Hit);
                     }
                     break;
                 }
@@ -919,6 +1323,11 @@ fn encode_control_value_frame(target: u32, value: i32) -> Vec<u8> {
 }
 
 fn selftest() {
+    // 0. ALSA struct layout must match the kernel ABI (608 bytes).
+    let (hw_size, sw_size) = sound::layout_check();
+    assert_eq!(hw_size, 608, "snd_pcm_hw_params size drifted: {hw_size}");
+    println!("selftest 0/3 ok: ALSA hw_params layout = {hw_size} bytes (sw_params {sw_size})");
+
     // 1. Codec round trip.
     let frame = encode_control_value_frame(fj1::ADC_CROSSFADER, 2048);
     let msg = fj1::decode(&frame[4..]);
@@ -994,6 +1403,12 @@ fn main() {
         selftest();
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--wav") {
+        let path = args.get(i + 1).map(|s| s.as_str()).unwrap_or("sfx-demo.wav");
+        sound::render_demo_wav(path).expect("write wav");
+        println!("wrote sfx demo: {path}");
+        return;
+    }
     let headless = args.iter().position(|a| a == "--headless").map(|i| {
         args.get(i + 1)
             .and_then(|v| v.parse::<u32>().ok())
@@ -1046,6 +1461,8 @@ fn main() {
     let mut canvas = Canvas::new(lw, lh);
     let mut touch = Touch::open("/dev/input/event2");
     let fj1_state = fj1::spawn();
+    let sfx_queue = sound::new_queue();
+    sound::spawn(sfx_queue.clone());
 
     let mut last = Instant::now();
     loop {
@@ -1072,6 +1489,12 @@ fn main() {
             (s.target_x(W), s.target_y(H), label)
         };
         game.update(dt, ctrl_x, ctrl_y);
+        if !game.sfx.is_empty() {
+            let mut q = sfx_queue.lock().unwrap();
+            for sfx in game.sfx.drain(..) {
+                q.push_back(sfx);
+            }
+        }
         game.draw(&mut canvas, label);
         fb.flush(&canvas.px);
         let elapsed = Instant::now().duration_since(now);
