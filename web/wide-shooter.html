@@ -190,6 +190,7 @@
           <span>画面 1920×480（4:1）</span>
           <span>ショット自動発射</span>
           <span>ボス魚 出現</span>
+          <span>BGMループ付き</span>
         </div>
       </header>
 
@@ -228,6 +229,7 @@
         <span>SCORE <b id="st-score">000000</b></span>
         <span>HI <b id="st-hi">000000</b></span>
         <span>残機 <b id="st-lives">♥♥♥</b></span>
+        <span><b id="st-bgm">BGM ♪ 深海ループ</b></span>
         <span id="st-msg">タイトル画面では自動操縦のデモが流れています</span>
       </div>
 
@@ -239,6 +241,7 @@
             <li>ショット：自動発射（構えなくてよい）</li>
             <li>ボム：<kbd>Space</kbd> またはボムボタン。画面内の敵に大ダメージ＋敵弾を消す</li>
             <li>一時停止：<kbd>P</kbd> / <kbd>Esc</kbd></li>
+            <li>音とBGM：「サウンド」ボタンでON／OFF（初期はOFF。ONで効果音とBGMが流れます）</li>
           </ul>
         </div>
         <div class="card">
@@ -256,7 +259,7 @@
         </div>
       </section>
 
-      <footer class="note">音はブラウザ内で合成しています（外部ファイルなし）。ハイスコアはこのページを開いている間だけ保持されます。</footer>
+      <footer class="note">効果音もBGMもブラウザ内で合成しています（外部ファイルなし）。BGMは深海をイメージしたゆったりしたベース＋アルペジオのループで、ボス出現中はテンポの速い緊張感のあるパターンに切り替わります。サウンドは初期状態でOFFです。ハイスコアはこのページを開いている間だけ保持されます。</footer>
     </div>
     <noscript><p style="padding:16px">このゲームには JavaScript が必要です。</p></noscript>
 
@@ -330,6 +333,96 @@
       function sndPlayerDown() { noiseBurst(0.5, 0.3); tone(320, 0.6, 'sawtooth', 0.14, 40); }
       function sndWarn() { tone(196, 0.16, 'square', 0.10); setTimeout(function(){ tone(196, 0.16, 'square', 0.10); }, 220); setTimeout(function(){ tone(196, 0.22, 'square', 0.10); }, 440); }
       function sndBomb() { noiseBurst(0.7, 0.35); tone(90, 0.7, 'sine', 0.25, 30); }
+
+      // ---------------- BGM (synth loop, no files) ----------------
+      // Deep-sea loop: slow bass + pad + arpeggio. Boss: faster, tenser pattern.
+      // BGM shares the sound ON/OFF switch and stays quieter than the SFX.
+      var bgmGain = null, bgmTimer = null, bgmStep = 0, bgmNextTime = 0, bgmIsBoss = false;
+      var stBgm = document.getElementById('st-bgm');
+      function midiHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+      var BGM_NORMAL = [
+        { bass: 33, chord: [57, 60, 64], arp: [57, 60, 64, 71, 64, 60, 64, 71] },
+        { bass: 29, chord: [53, 57, 60], arp: [53, 57, 60, 65, 60, 57, 60, 65] },
+        { bass: 36, chord: [48, 52, 55], arp: [55, 60, 64, 67, 64, 60, 64, 67] },
+        { bass: 31, chord: [55, 59, 62], arp: [55, 59, 62, 67, 62, 59, 62, 67] }
+      ];
+      var BGM_BOSS = [
+        { bass: 33, chord: [57, 60, 64], arp: [57, 60, 64, 69, 64, 60, 64, 69] },
+        { bass: 33, chord: [57, 60, 64], arp: [57, 60, 64, 69, 64, 60, 64, 69] },
+        { bass: 29, chord: [53, 57, 60], arp: [53, 57, 60, 65, 60, 57, 60, 65] },
+        { bass: 28, chord: [52, 56, 59], arp: [52, 56, 59, 64, 59, 56, 59, 64] }
+      ];
+      function bgmNote(freq, when, dur, type, vol) {
+        var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = type; o.frequency.setValueAtTime(freq, when);
+        g.gain.setValueAtTime(0.0001, when);
+        g.gain.exponentialRampToValueAtTime(vol, when + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+        o.connect(g); g.connect(bgmGain);
+        o.start(when); o.stop(when + dur + 0.05);
+      }
+      function bgmPad(bar, when, stepDur, boss) {
+        var f = audioCtx.createBiquadFilter();
+        f.type = 'lowpass'; f.frequency.value = boss ? 900 : 720; f.Q.value = 0.4;
+        f.connect(bgmGain);
+        var barDur = stepDur * 8;
+        for (var i = 0; i < bar.chord.length; i++) {
+          var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+          o.type = 'triangle'; o.frequency.setValueAtTime(midiHz(bar.chord[i]), when);
+          g.gain.setValueAtTime(0.0001, when);
+          g.gain.linearRampToValueAtTime(0.028, when + 0.4);
+          g.gain.setValueAtTime(0.028, Math.max(when + 0.4, when + barDur - 0.5));
+          g.gain.linearRampToValueAtTime(0.0001, when + barDur);
+          o.connect(g); g.connect(f);
+          o.start(when); o.stop(when + barDur + 0.05);
+        }
+      }
+      function scheduleBgm() {
+        if (!audioCtx || !bgmGain) return;
+        var bossNow = !!(typeof G !== 'undefined' && G && state === 'playing' && G.fishes && G.fishes.some(function (x) { return x.kind === 'boss'; }));
+        if (bossNow !== bgmIsBoss) {
+          bgmIsBoss = bossNow;
+          if (stBgm) stBgm.textContent = bossNow ? 'BGM ♪ BOSS' : 'BGM ♪ 深海ループ';
+        }
+        while (bgmNextTime < audioCtx.currentTime + 0.25) {
+          var bpm = bgmIsBoss ? 112 : 84;
+          var stepDur = 60 / bpm / 2;
+          var prog = bgmIsBoss ? BGM_BOSS : BGM_NORMAL;
+          var barIdx = Math.floor(bgmStep / 8) % prog.length;
+          var stepInBar = bgmStep % 8;
+          var bar = prog[barIdx];
+          var when = bgmNextTime;
+          if (stepInBar === 0) {
+            bgmPad(bar, when, stepDur, bgmIsBoss);
+            bgmNote(midiHz(bar.bass), when, stepDur * 7.5, 'sine', 0.16);
+            bgmNote(midiHz(bar.bass + 12), when, stepDur * 3.5, 'triangle', 0.05);
+          }
+          if (bgmIsBoss && stepInBar === 4) bgmNote(midiHz(bar.bass), when, stepDur * 3.5, 'sine', 0.14);
+          var arpNote = bar.arp[stepInBar];
+          bgmNote(midiHz(arpNote + 12), when, stepDur * 0.95, 'sine', stepInBar % 2 === 0 ? 0.055 : 0.038);
+          if (bgmIsBoss && stepInBar % 2 === 0) bgmNote(midiHz(arpNote), when, stepDur * 0.5, 'square', 0.012);
+          bgmStep++;
+          bgmNextTime += stepDur;
+        }
+      }
+      function startBgm() {
+        if (!soundOn || !audioCtx || bgmTimer) return;
+        if (!bgmGain) {
+          bgmGain = audioCtx.createGain();
+          bgmGain.gain.value = 0.9;
+          bgmGain.connect(audioCtx.destination);
+        }
+        bgmStep = 0;
+        bgmNextTime = audioCtx.currentTime + 0.06;
+        bgmTimer = setInterval(scheduleBgm, 90);
+        scheduleBgm();
+      }
+      function stopBgm() {
+        if (bgmTimer) { clearInterval(bgmTimer); bgmTimer = null; }
+      }
+      function syncBgm() {
+        if (soundOn && state !== 'paused') startBgm(); else stopBgm();
+      }
 
       // ---------------- game state ----------------
       var state = 'title'; // title | playing | paused | over
@@ -506,6 +599,7 @@
       // ---------------- flow ----------------
       function startGame() {
         ensureAudio();
+        syncBgm();
         G = newGame(false);
         state = 'playing';
         ovTitle.hidden = true; ovOver.hidden = true; ovPause.hidden = true;
@@ -517,6 +611,7 @@
       function pauseGame() {
         if (state !== 'playing') return;
         state = 'paused';
+        stopBgm();
         ovPause.hidden = false;
         btnPause.textContent = '▶ 再開';
       }
@@ -524,11 +619,13 @@
         if (state !== 'paused') return;
         ensureAudio();
         state = 'playing';
+        syncBgm();
         ovPause.hidden = true;
         btnPause.textContent = '⏸ 一時停止';
       }
       function gameOver() {
         state = 'over';
+        syncBgm();
         if (G.score > hiScore) hiScore = G.score;
         finalScore.textContent = 'SCORE ' + pad(G.score) + (G.score >= hiScore && G.score > 0 ? ' ★HI!' : '');
         ovOver.hidden = false;
@@ -558,9 +655,9 @@
       btnBomb.addEventListener('click', function () { ensureAudio(); useBomb(); });
       btnSound.addEventListener('click', function () {
         soundOn = !soundOn;
-        btnSound.textContent = soundOn ? '🔊 サウンド ON' : '🔇 サウンド OFF';
+        btnSound.textContent = soundOn ? '🔊 サウンド ON（BGM♪）' : '🔇 サウンド OFF';
         btnSound.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
-        if (soundOn) ensureAudio();
+        if (soundOn) { ensureAudio(); syncBgm(); } else { stopBgm(); }
       });
       btnFs.addEventListener('click', function () {
         var el = stage;
