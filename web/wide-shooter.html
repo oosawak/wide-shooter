@@ -221,7 +221,7 @@
       <div class="controls">
         <button class="btn" id="btn-pause" type="button" disabled>⏸ 一時停止</button>
         <button class="btn bomb" id="btn-bomb" type="button" disabled>💣 ボム <span id="bomb-count">×2</span></button>
-        <button class="btn" id="btn-sound" type="button" aria-pressed="true">🔊 サウンド ON</button>
+        <button class="btn" id="btn-sound" type="button" aria-pressed="false">🔇 サウンド OFF</button>
         <button class="btn" id="btn-fs" type="button">⛶ 全画面</button>
       </div>
       <div class="status-line" aria-live="polite">
@@ -286,7 +286,7 @@
       var stMsg = document.getElementById('st-msg');
 
       // ---------------- audio (synth, no files) ----------------
-      var audioCtx = null, soundOn = true, lastShotSnd = 0;
+      var audioCtx = null, soundOn = false, lastShotSnd = 0;
       function ensureAudio() {
         if (!audioCtx) {
           var AC = window.AudioContext || window.webkitAudioContext;
