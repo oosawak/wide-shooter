@@ -630,11 +630,14 @@ mod sound {
 
     // ------------------------------------------------------------ BGM
 
-    /// Step-sequenced BGM: Am - F - C - G, one bar each, 96 BPM,
-    /// 16th-note steps (7500 samples). Bass on the beat structure,
-    /// a quiet arpeggio on 8ths, and a soft pad per bar. Kept well
-    /// under the effects in level.
-    const STEP_SAMPLES: u64 = 7_500;
+    /// Step-sequenced BGM, matching the web version: Am - F - C - G,
+    /// one bar each, 84 BPM (16th-note step = 8571 samples), bass,
+    /// a quiet arpeggio and a soft pad under the effects. While the
+    /// boss is on screen the pattern switches to a tenser 112 BPM
+    /// variant (step = 6429 samples): bass on every 8th alternating
+    /// root/octave, arpeggio on every 16th.
+    const STEP_NORMAL: u64 = 8_571;
+    const STEP_BOSS: u64 = 6_429;
     const CHORD_ROOT: [f32; 4] = [55.00, 43.65, 65.41, 49.00]; // A1 F1 C2 G1
     const CHORD_TONES: [[f32; 3]; 4] = [
         [220.00, 261.63, 329.63], // Am
@@ -691,6 +694,7 @@ mod sound {
         seed: u32,
         lp: f32,
         music_on: bool,
+        boss_mode: bool,
         music_time: u64,
         music_step: u64,
         music_voices: Vec<MusicVoice>,
@@ -709,7 +713,23 @@ mod sound {
             }
         }
 
+        fn step_len(&self) -> u64 {
+            if self.boss_mode { STEP_BOSS } else { STEP_NORMAL }
+        }
+
+        /// Switch between the normal and boss patterns. The step
+        /// phase restarts so the new pattern begins on a bar line.
+        pub fn set_boss_mode(&mut self, on: bool) {
+            if self.boss_mode != on {
+                self.boss_mode = on;
+                self.music_time = 0;
+                self.music_step = u64::MAX;
+                self.music_voices.clear();
+            }
+        }
+
         fn on_music_step(&mut self, step: u64) {
+            let step_len = self.step_len();
             let s16 = (step % 16) as usize;
             let bar = ((step / 16) % 4) as usize;
             let root = CHORD_ROOT[bar];
@@ -720,38 +740,62 @@ mod sound {
                         kind: MusicKind::Pad,
                         freq: f,
                         pos: 0,
-                        dur: (STEP_SAMPLES * 16) as u32,
-                        gain: 0.045,
+                        dur: (step_len * 16) as u32,
+                        gain: 0.028,
                     });
                 }
             }
-            // Bass: root on 0 and 8, fifth on 10, octave on 14.
-            let bass_note = match s16 {
-                0 | 8 => Some(root),
-                10 => Some(root * 1.5),
-                14 => Some(root * 2.0),
-                _ => None,
-            };
-            if let Some(f) = bass_note {
-                self.music_voices.push(MusicVoice {
-                    kind: MusicKind::Bass,
-                    freq: f,
-                    pos: 0,
-                    dur: (STEP_SAMPLES * 3) as u32,
-                    gain: 0.20,
-                });
-            }
-            // Arpeggio on 8th notes, cycling the chord tones an octave up.
-            if s16 % 2 == 0 {
+            if self.boss_mode {
+                // Boss: driving bass on every 8th, root/octave.
+                if s16 % 2 == 0 {
+                    let f = if s16 % 4 == 0 { root } else { root * 2.0 };
+                    self.music_voices.push(MusicVoice {
+                        kind: MusicKind::Bass,
+                        freq: f,
+                        pos: 0,
+                        dur: (step_len * 2) as u32,
+                        gain: 0.17,
+                    });
+                }
+                // Arpeggio on every 16th.
                 let tone = CHORD_TONES[bar][ARP_PATTERN[self.arp_idx % ARP_PATTERN.len()]];
                 self.arp_idx += 1;
                 self.music_voices.push(MusicVoice {
                     kind: MusicKind::Arp,
                     freq: tone * 2.0,
                     pos: 0,
-                    dur: (STEP_SAMPLES * 2) as u32,
-                    gain: 0.06,
+                    dur: step_len as u32,
+                    gain: 0.05,
                 });
+            } else {
+                // Bass: root on 0 and 8, fifth on 10, octave on 14.
+                let bass_note = match s16 {
+                    0 | 8 => Some(root),
+                    10 => Some(root * 1.5),
+                    14 => Some(root * 2.0),
+                    _ => None,
+                };
+                if let Some(f) = bass_note {
+                    self.music_voices.push(MusicVoice {
+                        kind: MusicKind::Bass,
+                        freq: f,
+                        pos: 0,
+                        dur: (step_len * 3) as u32,
+                        gain: 0.16,
+                    });
+                }
+                // Arpeggio on 8th notes, cycling the chord tones an octave up.
+                if s16 % 2 == 0 {
+                    let tone = CHORD_TONES[bar][ARP_PATTERN[self.arp_idx % ARP_PATTERN.len()]];
+                    self.arp_idx += 1;
+                    self.music_voices.push(MusicVoice {
+                        kind: MusicKind::Arp,
+                        freq: tone * 2.0,
+                        pos: 0,
+                        dur: (step_len * 2) as u32,
+                        gain: 0.05,
+                    });
+                }
             }
         }
 
@@ -760,7 +804,7 @@ mod sound {
             let frames = out.len() / 2;
             for i in 0..frames {
                 if self.music_on {
-                    let step = self.music_time / STEP_SAMPLES;
+                    let step = self.music_time / self.step_len();
                     if step != self.music_step {
                         self.music_step = step;
                         self.on_music_step(step);
@@ -786,7 +830,15 @@ mod sound {
         }
     }
 
-    pub type Queue = Arc<Mutex<VecDeque<Sfx>>>;
+    /// Messages from the game loop to the audio thread.
+    #[derive(Clone, Copy)]
+    pub enum Cmd {
+        Sfx(Sfx),
+        /// Boss on screen: switch the BGM pattern.
+        Boss(bool),
+    }
+
+    pub type Queue = Arc<Mutex<VecDeque<Cmd>>>;
 
     pub fn new_queue() -> Queue {
         Arc::new(Mutex::new(VecDeque::new()))
@@ -984,8 +1036,11 @@ mod sound {
         loop {
             {
                 let mut q = queue.lock().unwrap();
-                while let Some(sfx) = q.pop_front() {
-                    mixer.trigger(sfx);
+                while let Some(cmd) = q.pop_front() {
+                    match cmd {
+                        Cmd::Sfx(sfx) => mixer.trigger(sfx),
+                        Cmd::Boss(on) => mixer.set_boss_mode(on),
+                    }
                 }
             }
             mixer.render(&mut buf);
@@ -1003,9 +1058,10 @@ mod sound {
     /// Offline render for `--wav`: a short scripted sequence so the
     /// effects can be auditioned on a PC.
     pub fn render_demo_wav(path: &str) -> std::io::Result<()> {
-        // 12 s: the BGM loops throughout (Am F C G, ~10 s per cycle),
-        // with a few effects on top so both layers can be auditioned.
-        let seconds = 12.0f32;
+        // 14 s: normal BGM (Am F C G at 84 BPM), the boss pattern
+        // from 5 s to 10 s, then back to normal, with a few effects
+        // on top so both patterns can be auditioned.
+        let seconds = 14.0f32;
         let total = (RATE as f32 * seconds) as usize;
         let mut mixer = Mixer::new();
         let mut pcm = vec![0i16; total * 2];
@@ -1015,16 +1071,22 @@ mod sound {
             (1.35, Sfx::Shot),
             (2.55, Sfx::Hit),
             (3.90, Sfx::Explosion),
-            (8.90, Sfx::BossExplosion),
+            (9.20, Sfx::BossExplosion),
         ];
+        let boss_script: [(f32, bool); 2] = [(5.0, true), (10.0, false)];
         let chunk = 1024;
         let mut done = 0;
         let mut next = 0;
+        let mut next_boss = 0;
         while done < total {
             let now_sec = done as f32 / RATE as f32;
             while next < script.len() && script[next].0 <= now_sec {
                 mixer.trigger(script[next].1);
                 next += 1;
+            }
+            while next_boss < boss_script.len() && boss_script[next_boss].0 <= now_sec {
+                mixer.set_boss_mode(boss_script[next_boss].1);
+                next_boss += 1;
             }
             let n = chunk.min(total - done);
             mixer.render(&mut pcm[done * 2..(done + n) * 2]);
@@ -1585,6 +1647,7 @@ fn main() {
     let fj1_state = fj1::spawn();
     let sfx_queue = sound::new_queue();
     sound::spawn(sfx_queue.clone());
+    let mut boss_music = false;
 
     let mut last = Instant::now();
     loop {
@@ -1611,10 +1674,15 @@ fn main() {
             (s.target_x(W), s.target_y(H), label)
         };
         game.update(dt, ctrl_x, ctrl_y);
+        let boss_now = game.fishes.iter().any(|f| f.boss && f.alive);
+        if boss_now != boss_music {
+            boss_music = boss_now;
+            sfx_queue.lock().unwrap().push_back(sound::Cmd::Boss(boss_now));
+        }
         if !game.sfx.is_empty() {
             let mut q = sfx_queue.lock().unwrap();
             for sfx in game.sfx.drain(..) {
-                q.push_back(sfx);
+                q.push_back(sound::Cmd::Sfx(sfx));
             }
         }
         game.draw(&mut canvas, label);
