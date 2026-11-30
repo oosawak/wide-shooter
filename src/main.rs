@@ -350,8 +350,11 @@ impl Touch {
 /// big-endian length plus a Protocol Buffers ControlMessage; field
 /// numbers follow docs/control_protocol.proto: kind=1, event=4,
 /// target=5, value=6 (sint32, zigzag). Only CONTROL_VALUE events are
-/// consumed here. ADC targets: 1 = crossfader (left 0 .. right 4095),
-/// 2 / 3 = channel faders L / R (near 0 .. far 4095).
+/// consumed here. ADC targets: 1 = crossfader, 2 / 3 = channel
+/// faders L / R. The value direction on the real hardware is the
+/// opposite of the SDK document: crossfader left 4095 .. right 0,
+/// channel faders near 4095 .. far 0 (confirmed on the machine,
+/// 2026-11-30).
 mod fj1 {
     use std::io::Read;
     use std::net::TcpStream;
@@ -421,17 +424,19 @@ mod fj1 {
             if !self.cross_engaged {
                 return None;
             }
-            self.cross.map(|v| 40 + v * (w - 120) / 4095)
+            // Real hardware: right end is 0, left end is 4095.
+            self.cross.map(|v| 40 + (4095 - v) * (w - 120) / 4095)
         }
 
         /// Ship target y from the most recently moved channel fader
-        /// (far end 4095 = top of the screen), once one has moved.
+        /// (far end 0 = top of the screen on the real hardware),
+        /// once one has moved.
         pub fn target_y(&self, h: i32) -> Option<i32> {
             if !self.vol_engaged {
                 return None;
             }
             let v = if self.vol_from_r { self.vol_r } else { self.vol_l }?;
-            Some(30 + (4095 - v) * (h - 60) / 4095)
+            Some(30 + v * (h - 60) / 4095)
         }
     }
 
@@ -1528,12 +1533,14 @@ fn selftest() {
         .expect("bind mock server (is something already on 4771?)");
     let server = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().expect("accept");
-        // Connect-time resend: faders at rest.
-        s.write_all(&encode_control_value_frame(fj1::ADC_CROSSFADER, 100)).unwrap();
+        // Connect-time resend: faders at rest (crossfader near the
+        // left end, which reads 4000 on the real hardware).
+        s.write_all(&encode_control_value_frame(fj1::ADC_CROSSFADER, 4000)).unwrap();
         s.write_all(&encode_control_value_frame(fj1::ADC_VOL_L, 2000)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(150));
-        // The player pushes the crossfader right and the channel fader up.
-        s.write_all(&encode_control_value_frame(fj1::ADC_CROSSFADER, 4000)).unwrap();
+        // The player pushes the crossfader right (value falls to ~0)
+        // and the channel fader far (value also falls to ~0).
+        s.write_all(&encode_control_value_frame(fj1::ADC_CROSSFADER, 100)).unwrap();
         s.write_all(&encode_control_value_frame(fj1::ADC_VOL_L, 100)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
     });
@@ -1542,7 +1549,7 @@ fn selftest() {
     let ok = loop {
         {
             let s = state.lock().unwrap();
-            if s.cross_engaged && s.vol_engaged && s.cross == Some(4000) && s.vol_l == Some(100) {
+            if s.cross_engaged && s.vol_engaged && s.cross == Some(100) && s.vol_l == Some(100) {
                 break true;
             }
         }
@@ -1557,7 +1564,7 @@ fn selftest() {
         (s.target_x(W), s.target_y(H))
     };
     println!("selftest 2/3 ok: mock faders engaged, target = ({:?}, {:?})", tx, ty);
-    assert!(tx.unwrap() > 1700 && ty.unwrap() > 400, "fader mapping range");
+    assert!(tx.unwrap() > 1700 && ty.unwrap() < 80, "fader mapping range");
     let _ = server.join();
 
     // 3. The ship actually flies to the fader target.
